@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Orbit Hop</title>
+<meta name="claude:search" content="An arcade game where a glowing comet circles planets and the player taps to slingshot it to the next one. Collect gold stars for bonus points and avoid drifting off into space. Neon planets on a dark starfield, in the spirit of one-tap orbit-hopping mobile games.">
+<meta name="description" content="Slingshot from planet to planet. Tap to launch, don't drift into the void.">
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #05060f; overflow: hidden;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: #e8ecff;
+    touch-action: none; user-select: none; -webkit-user-select: none; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #hud { position: fixed; top: 14px; left: 0; right: 0; display: flex; justify-content: space-between;
+    padding: 0 18px; pointer-events: none; font-weight: 700; letter-spacing: .04em; }
+  #hud .big { font-size: 28px; }
+  #hud .small { font-size: 13px; opacity: .65; font-weight: 600; }
+  #overlay { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; text-align: center; gap: 14px; background: rgba(5,6,15,.55);
+    backdrop-filter: blur(2px); transition: opacity .25s; }
+  #overlay.hidden { opacity: 0; pointer-events: none; }
+  #overlay h1 { margin: 0; font-size: clamp(40px, 9vw, 72px); letter-spacing: .06em;
+    background: linear-gradient(90deg, #7cf3ff, #b48cff, #ff8ad8); -webkit-background-clip: text;
+    background-clip: text; color: transparent; }
+  #overlay p { margin: 0; max-width: 340px; line-height: 1.5; opacity: .85; }
+  #overlay button { margin-top: 8px; font: inherit; font-weight: 700; font-size: 18px; padding: 12px 34px;
+    border-radius: 999px; border: 0; cursor: pointer; color: #05060f;
+    background: linear-gradient(90deg, #7cf3ff, #b48cff); box-shadow: 0 0 24px #7cf3ff55; }
+  #overlay button:focus-visible { outline: 3px solid #fff; outline-offset: 3px; }
+  #final { font-size: 20px; font-weight: 700; }
+  kbd { background: #1b1f3a; border-radius: 4px; padding: 1px 6px; font-size: .9em; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud">
+  <div><div class="big" id="score">0</div><div class="small">SCORE</div></div>
+  <div style="text-align:right"><div class="big" id="best">0</div><div class="small">BEST</div></div>
+</div>
+<div id="overlay">
+  <h1>ORBIT HOP</h1>
+  <div id="final" hidden></div>
+  <p>You're a comet caught in orbit. <b>Tap</b>, <b>click</b> or press <kbd>Space</kbd> to break free
+     and slingshot to the next planet. Grab stars for bonus points. Miss, and you're lost to the void.</p>
+  <button id="play">Play</button>
+</div>
+<script>
+(() => {
+  const cv = document.getElementById('c'), cx = cv.getContext('2d');
+  const scoreEl = document.getElementById('score'), bestEl = document.getElementById('best');
+  const overlay = document.getElementById('overlay'), finalEl = document.getElementById('final');
+  const playBtn = document.getElementById('play');
+  let W = 0, H = 0, DPR = 1;
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth; H = window.innerHeight;
+    cv.width = W * DPR; cv.height = H * DPR;
+    cx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  }
+  addEventListener('resize', resize); resize();
+
+  // ---------- audio ----------
+  let ac = null;
+  function beep(freq, dur = 0.12, type = 'sine', vol = 0.12, slide = 0) {
+    try {
+      ac = ac || new (window.AudioContext || window.webkitAudioContext)();
+      const o = ac.createOscillator(), g = ac.createGain(), t = ac.currentTime;
+      o.type = type; o.frequency.setValueAtTime(freq, t);
+      if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, freq + slide), t + dur);
+      g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      o.connect(g).connect(ac.destination); o.start(t); o.stop(t + dur);
+    } catch (e) {}
+  }
+
+  // ---------- state ----------
+  const HUES = [190, 265, 320, 30, 140, 50];
+  const rand = (a, b) => a + Math.random() * (b - a);
+  let planets, stars, particles, bgStars, comet, camY, score, best, state, level, shake, trail;
+  try { best = +(localStorage.getItem('orbitHopBest') || 0); } catch (e) { best = 0; }
+  bestEl.textContent = best;
+
+  function makeBg() {
+    bgStars = [];
+    for (let i = 0; i < 160; i++) bgStars.push({ x: Math.random(), y: Math.random(), z: rand(0.15, 1), tw: rand(0, 6.28) });
+  }
+
+  function addPlanet(y) {
+    const n = planets.length;
+    const diff = Math.min(n / 40, 1);                       // 0 → 1 over 40 planets
+    const r = rand(18, 30) * (1 - diff * 0.25);
+    const orbit = r + rand(30, 44) * (1 - diff * 0.3);
+    const margin = orbit + 16;
+    const p = {
+      x: rand(margin, Math.max(margin + 1, W - margin)), y, r, orbit,
+      hue: HUES[n % HUES.length], id: n,
+      vx: n > 6 && Math.random() < 0.25 + diff * 0.4 ? rand(30, 60 + diff * 60) * (Math.random() < .5 ? -1 : 1) : 0,
+      rings: Math.random() < 0.3
+    };
+    planets.push(p);
+    if (n > 0 && Math.random() < 0.6) {
+      const prev = planets[n - 1];
+      stars.push({ x: (prev.x + p.x) / 2 + rand(-40, 40), y: (prev.y + p.y) / 2, got: false, spin: rand(0, 6) });
+    }
+  }
+
+  function reset() {
+    planets = []; stars = []; particles = []; trail = [];
+    score = 0; level = 0; shake = 0; camY = 0;
+    const startY = H * 0.72;
+    let y = startY;
+    addPlanet(y);
+    planets[0].x = W / 2; planets[0].vx = 0;
+    for (let i = 0; i < 8; i++) { y -= gap(); addPlanet(y); }
+    const p0 = planets[0];
+    comet = { mode: 'orbit', p: p0, ang: Math.PI / 2, dir: 1, x: 0, y: 0, vx: 0, vy: 0, angSpeed: 2.6 };
+    placeOnOrbit();
+    camY = p0.y - H * 0.72;
+    scoreEl.textContent = 0;
+  }
+  function gap() { return rand(150, 210) + Math.min(planets.length * 2.5, 70); }
+
+  function placeOnOrbit() {
+    const c = comet, p = c.p;
+    c.x = p.x + Math.cos(c.ang) * p.orbit;
+    c.y = p.y + Math.sin(c.ang) * p.orbit;
+  }
+
+  function launch() {
+    if (state !== 'play' || comet.mode !== 'orbit') return;
+    const c = comet, p = c.p;
+    const speed = 430 + Math.min(score * 4, 160);
+    // tangent direction of travel
+    c.vx = -Math.sin(c.ang) * c.dir * speed + p.vx;
+    c.vy =  Math.cos(c.ang) * c.dir * speed;
+    c.mode = 'fly'; c.from = p; c.flyT = 0;
+    beep(520, 0.12, 'triangle', 0.1, 400);
+  }
+
+  function capture(p) {
+    const c = comet;
+    const dx = c.x - p.x, dy = c.y - p.y;
+    c.ang = Math.atan2(dy, dx);
+    // keep the turning direction consistent with incoming velocity
+    const cross = dx * (c.vy) - dy * (c.vx - p.vx);
+    c.dir = cross >= 0 ? 1 : -1;
+    c.angSpeed = Math.min(2.6 + p.id * 0.04, 4.2) * (44 / p.orbit) * 1.1;
+    c.mode = 'orbit'; c.p = p;
+    if (p.id > level) {
+      score += (p.id - level); level = p.id; scoreEl.textContent = score;
+      burst(c.x, c.y, p.hue, 18);
+      beep(660 + Math.min(score, 30) * 12, 0.15, 'sine', 0.12);
+    }
+  }
+
+  function burst(x, y, hue, n, spd = 160) {
+    for (let i = 0; i < n; i++) {
+      const a = rand(0, 6.283), s = rand(spd * 0.3, spd);
+      particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: rand(0.4, 0.9), max: 0.9, hue });
+    }
+  }
+
+  function die() {
+    state = 'dead';
+    shake = 14;
+    burst(comet.x, comet.y, 0, 40, 260);
+    beep(220, 0.5, 'sawtooth', 0.12, -180);
+    if (score > best) { best = score; try { localStorage.setItem('orbitHopBest', best); } catch (e) {} bestEl.textContent = best; }
+    setTimeout(() => {
+      finalEl.hidden = false;
+      finalEl.textContent = `Score ${score}  ·  Best ${best}`;
+      playBtn.textContent = 'Play again';
+      overlay.classList.remove('hidden');
+      playBtn.focus();
+    }, 700);
+  }
+
+  function start() {
+    reset(); state = 'play';
+    overlay.classList.add('hidden');
+    beep(440, 0.1, 'triangle', 0.08, 200);
+  }
+
+  // ---------- input ----------
+  playBtn.addEventListener('click', e => { e.stopPropagation(); start(); });
+  cv.addEventListener('pointerdown', e => { e.preventDefault(); launch(); });
+  addEventListener('keydown', e => {
+    if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'Enter') {
+      e.preventDefault();
+      if (state === 'play') launch(); else if (!overlay.classList.contains('hidden')) start();
+    }
+  });
+
+  // ---------- update ----------
+  function update(dt) {
+    for (const p of planets) {
+      if (p.vx) {
+        p.x += p.vx * dt;
+        if (p.x < p.orbit + 10 && p.vx < 0 || p.x > W - p.orbit - 10 && p.vx > 0) p.vx *= -1;
+      }
+    }
+    const c = comet;
+    if (state === 'play') {
+      if (c.mode === 'orbit') {
+        c.ang += c.angSpeed * c.dir * dt;
+        placeOnOrbit();
+      } else {
+        c.x += c.vx * dt; c.y += c.vy * dt; c.flyT += dt;
+        // capture check
+        for (const p of planets) {
+          if (p === c.from && c.flyT < 0.35) continue;
+          const d = Math.hypot(c.x - p.x, c.y - p.y);
+          if (d <= p.orbit + 2) {
+            if (d < p.r + 4) { die(); break; }   // crashed into the surface
+            capture(p); break;
+          }
+        }
+        // lost in space
+        const sy = c.y - camY;
+        if (state === 'play' && (c.x < -30 || c.x > W + 30 || sy > H + 30 || sy < -H * 0.6)) die();
+      }
+      // stars
+      for (const s of stars) {
+        if (!s.got && Math.hypot(c.x - s.x, c.y - s.y) < 22) {
+          s.got = true; score += 2; scoreEl.textContent = score;
+          burst(s.x, s.y, 50, 14, 120); beep(1200, 0.1, 'square', 0.05, 600);
+        }
+      }
+      trail.push({ x: c.x, y: c.y });
+      if (trail.length > 28) trail.shift();
+    }
+    // camera follows current planet (or comet while flying)
+    const targetY = (c.mode === 'orbit' ? c.p.y : c.y) - H * 0.68;
+    camY += (targetY - camY) * Math.min(1, dt * 3);
+    // spawn ahead, cull behind
+    while (planets[planets.length - 1].y > camY - H) addPlanet(planets[planets.length - 1].y - gap());
+    planets = planets.filter(p => p.y < camY + H * 1.6 || p === c.p);
+    stars = stars.filter(s => s.y < camY + H * 1.6);
+    for (const pt of particles) { pt.x += pt.vx * dt; pt.y += pt.vy * dt; pt.vx *= 0.96; pt.vy *= 0.96; pt.life -= dt; }
+    particles = particles.filter(pt => pt.life > 0);
+    shake *= 0.88;
+  }
+
+  // ---------- draw ----------
+  let t = 0;
+  function draw() {
+    cx.fillStyle = '#05060f'; cx.fillRect(0, 0, W, H);
+    // parallax stars
+    for (const s of bgStars) {
+      const y = ((s.y * H - camY * s.z * 0.25) % H + H) % H;
+      const a = 0.35 + 0.35 * Math.sin(t * 2 + s.tw);
+      cx.fillStyle = `rgba(200,215,255,${a * s.z})`;
+      cx.fillRect(s.x * W, y, s.z * 1.8, s.z * 1.8);
+    }
+    cx.save();
+    const sx = (Math.random() - .5) * shake, sy = (Math.random() - .5) * shake;
+    cx.translate(sx, -camY + sy);
+
+    // planets
+    for (const p of planets) {
+      const cur = comet && comet.p === p && comet.mode === 'orbit';
+      cx.beginPath(); cx.arc(p.x, p.y, p.orbit, 0, 6.283);
+      cx.setLineDash([4, 8]); cx.lineWidth = cur ? 2 : 1.2;
+      cx.strokeStyle = `hsla(${p.hue},90%,70%,${cur ? .55 : .28})`; cx.stroke(); cx.setLineDash([]);
+      const g = cx.createRadialGradient(p.x - p.r * .4, p.y - p.r * .4, p.r * .1, p.x, p.y, p.r);
+      g.addColorStop(0, `hsl(${p.hue},90%,75%)`); g.addColorStop(1, `hsl(${p.hue},70%,32%)`);
+      cx.shadowColor = `hsl(${p.hue},90%,60%)`; cx.shadowBlur = 24;
+      cx.fillStyle = g; cx.beginPath(); cx.arc(p.x, p.y, p.r, 0, 6.283); cx.fill();
+      cx.shadowBlur = 0;
+      if (p.rings) {
+        cx.strokeStyle = `hsla(${p.hue},80%,80%,.6)`; cx.lineWidth = 2;
+        cx.beginPath(); cx.ellipse(p.x, p.y, p.r * 1.7, p.r * .45, -0.35, 0, 6.283); cx.stroke();
+      }
+    }
+    // stars (collectibles)
+    for (const s of stars) {
+      if (s.got) continue;
+      drawStar(s.x, s.y, 9, t * 2 + s.spin);
+    }
+    // trail
+    for (let i = 0; i < trail.length; i++) {
+      const a = i / trail.length;
+      cx.fillStyle = `rgba(124,243,255,${a * .5})`;
+      cx.beginPath(); cx.arc(trail[i].x, trail[i].y, 1 + a * 5, 0, 6.283); cx.fill();
+    }
+    // comet
+    if (comet && state !== 'dead') {
+      cx.shadowColor = '#7cf3ff'; cx.shadowBlur = 20; cx.fillStyle = '#eaffff';
+      cx.beginPath(); cx.arc(comet.x, comet.y, 7, 0, 6.283); cx.fill(); cx.shadowBlur = 0;
+    }
+    // particles
+    for (const pt of particles) {
+      cx.fillStyle = `hsla(${pt.hue},95%,70%,${pt.life / pt.max})`;
+      cx.fillRect(pt.x - 2, pt.y - 2, 4, 4);
+    }
+    cx.restore();
+  }
+  function drawStar(x, y, r, rot) {
+    cx.save(); cx.translate(x, y); cx.rotate(rot);
+    cx.shadowColor = '#ffd76a'; cx.shadowBlur = 14; cx.fillStyle = '#ffe48a';
+    cx.beginPath();
+    for (let i = 0; i < 10; i++) {
+      const rr = i % 2 ? r * .45 : r, a = i * Math.PI / 5;
+      cx.lineTo(Math.cos(a) * rr, Math.sin(a) * rr);
+    }
+    cx.closePath(); cx.fill(); cx.restore();
+  }
+
+  // ---------- loop ----------
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min((now - last) / 1000, 1 / 30); last = now; t += dt;
+    update(dt); draw();
+    requestAnimationFrame(frame);
+  }
+  makeBg(); reset(); state = 'menu';
+  requestAnimationFrame(frame);
+
+  // test hook
+  window.__orbitHop = { get state() { return state; }, get score() { return score; }, get comet() { return comet; }, launch, start };
+})();
+</script>
+</body>
+</html>
